@@ -72,19 +72,28 @@ public class LiepinController {
         Map<String, Object> response = new HashMap<>();
 
         try {
-            // 未登录则不允许启动
-            if (!playwrightManager.isLoggedIn("liepin")) {
-                response.put("success", false);
-                response.put("message", "请先登录猎聘");
-                response.put("status", "not_logged_in");
-                return ResponseEntity.badRequest().body(response);
-            }
-
             // 检查是否已有任务在运行
             if (liepinJobService.isRunning()) {
                 response.put("success", false);
                 response.put("message", "猎聘任务已在运行中，请等待当前任务完成");
                 response.put("status", "running");
+                return ResponseEntity.badRequest().body(response);
+            }
+
+            String activePlatform = playwrightManager.getActiveAutomationPlatform();
+            if (activePlatform != null && !activePlatform.equals("liepin")) {
+                response.put("success", false);
+                response.put("message", "当前有其他平台任务正在运行，请等待完成后再启动猎聘");
+                response.put("status", "other_platform_running");
+                response.put("activePlatform", activePlatform);
+                return ResponseEntity.badRequest().body(response);
+            }
+
+            // 未登录则不允许启动
+            if (!playwrightManager.isLoggedIn("liepin")) {
+                response.put("success", false);
+                response.put("message", "请先登录猎聘");
+                response.put("status", "not_logged_in");
                 return ResponseEntity.badRequest().body(response);
             }
 

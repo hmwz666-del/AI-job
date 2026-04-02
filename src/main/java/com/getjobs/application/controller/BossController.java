@@ -89,16 +89,30 @@ public class BossController {
     public ResponseEntity<Map<String, Object>> startBoss() {
         Map<String, Object> response = new HashMap<>();
         try {
-            if (!playwrightManager.isLoggedIn("boss")) {
-                response.put("success", false);
-                response.put("message", "请先登录Boss直聘");
-                response.put("status", "not_logged_in");
-                return ResponseEntity.badRequest().body(response);
-            }
             if (bossJobService.isRunning()) {
                 response.put("success", false);
                 response.put("message", "Boss任务已在运行中，请等待当前任务完成");
                 response.put("status", "running");
+                return ResponseEntity.badRequest().body(response);
+            }
+
+            String activePlatform = playwrightManager.getActiveAutomationPlatform();
+            if (activePlatform != null && !activePlatform.equals("boss")) {
+                response.put("success", false);
+                response.put("message", "当前有其他平台任务正在运行，请等待完成后再启动Boss");
+                response.put("status", "other_platform_running");
+                response.put("activePlatform", activePlatform);
+                return ResponseEntity.badRequest().body(response);
+            }
+
+            boolean isLoggedIn = playwrightManager.isLoggedIn("boss");
+            if (!isLoggedIn) {
+                isLoggedIn = playwrightManager.refreshBossLoginStatus();
+            }
+            if (!isLoggedIn) {
+                response.put("success", false);
+                response.put("message", "请先登录Boss直聘");
+                response.put("status", "not_logged_in");
                 return ResponseEntity.badRequest().body(response);
             }
             CompletableFuture.runAsync(() -> bossJobService.executeDelivery(pm -> {
@@ -115,6 +129,27 @@ public class BossController {
             response.put("success", false);
             response.put("message", "启动Boss任务失败: " + e.getMessage());
             response.put("error", e.getClass().getSimpleName());
+            return ResponseEntity.internalServerError().body(response);
+        }
+    }
+
+    /** GET - 实时检查 Boss 登录状态 */
+    @GetMapping("/login-status")
+    public ResponseEntity<Map<String, Object>> checkBossLoginStatus() {
+        Map<String, Object> response = new HashMap<>();
+        try {
+            boolean isLoggedIn = playwrightManager.isLoggedIn("boss");
+            if (!isLoggedIn && !bossJobService.isRunning() && !playwrightManager.isAutomationBusy()) {
+                isLoggedIn = playwrightManager.refreshBossLoginStatus();
+            }
+            response.put("success", true);
+            response.put("isLoggedIn", isLoggedIn);
+            response.put("message", isLoggedIn ? "已登录" : "未登录");
+            return ResponseEntity.ok(response);
+        } catch (Exception e) {
+            log.error("检查Boss登录状态失败", e);
+            response.put("success", false);
+            response.put("message", "检查Boss登录状态失败: " + e.getMessage());
             return ResponseEntity.internalServerError().body(response);
         }
     }

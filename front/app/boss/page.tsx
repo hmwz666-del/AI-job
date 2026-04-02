@@ -60,7 +60,17 @@ interface BlacklistItem {
   type: string
 }
 
+interface BossProgressEvent {
+  platform: string
+  type: 'info' | 'progress' | 'success' | 'error' | 'warning'
+  message: string
+  current?: number | null
+  total?: number | null
+  timestamp?: number
+}
+
 export default function BossPage() {
+  type ActionMessage = { type: 'success' | 'error' | 'info'; text: string }
   const [config, setConfig] = useState<BossConfig>({
     keywords: '',
     cityCode: '',
@@ -99,14 +109,35 @@ export default function BossPage() {
   const [isLoggedIn, setIsLoggedIn] = useState(false)
   const [isDelivering, setIsDelivering] = useState(false)
   const [checkingLogin, setCheckingLogin] = useState(true)
+  const [actionMessage, setActionMessage] = useState<ActionMessage | null>(null)
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
   const [showSaveDialog, setShowSaveDialog] = useState(false)
   const [saveResult, setSaveResult] = useState<{ success: boolean; message: string } | null>(null)
   const [showLogoutResultDialog, setShowLogoutResultDialog] = useState(false)
   const [logoutResult, setLogoutResult] = useState<{ success: boolean; message: string } | null>(null)
 
+  const refreshBossLoginStatus = useCallback(async () => {
+    try {
+      const response = await fetch('http://localhost:8888/api/boss/login-status')
+      const data = await response.json()
+      if (data.success) {
+        setIsLoggedIn(Boolean(data.isLoggedIn))
+        if (data.isLoggedIn) {
+          setActionMessage(null)
+        }
+        return Boolean(data.isLoggedIn)
+      }
+    } catch (error) {
+      console.warn('Failed to refresh boss login status:', error)
+    } finally {
+      setCheckingLogin(false)
+    }
+    return false
+  }, [])
+
   useEffect(() => {
     fetchAllData()
+    refreshBossLoginStatus()
 
     // 确保在客户端环境且 EventSource 可用
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
@@ -130,6 +161,9 @@ export default function BossPage() {
             try {
               const data = JSON.parse(event.data)
               setIsLoggedIn(data.bossLoggedIn || false)
+              if (data.bossLoggedIn) {
+                setActionMessage(null)
+              }
               setCheckingLogin(false)
             } catch (error) {
               console.error('[SSE] 解析连接消息失败:', error)
@@ -143,10 +177,62 @@ export default function BossPage() {
               const data = JSON.parse(event.data)
               if (data.platform === 'boss') {
                 setIsLoggedIn(data.isLoggedIn)
+                if (data.isLoggedIn) {
+                  setActionMessage(null)
+                }
                 setCheckingLogin(false)
               }
             } catch (error) {
               console.error('[SSE] 解析登录状态消息失败:', error)
+            }
+          },
+        },
+        { name: 'ping', handler: () => {} },
+      ],
+    })
+
+    return () => {
+      client.close()
+    }
+  }, [refreshBossLoginStatus])
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
+      return
+    }
+
+    const client = createSSEWithBackoff('http://localhost:8888/api/boss/stream', {
+      onError: (e, attempt, delay) => {
+        console.warn(`[Boss SSE] 连接错误，准备第${attempt}次重连，延迟 ${delay}ms`, e)
+      },
+      listeners: [
+        { name: 'connected', handler: () => {} },
+        {
+          name: 'progress',
+          handler: (event) => {
+            try {
+              const data = JSON.parse(event.data) as BossProgressEvent
+              if (!data?.message) {
+                return
+              }
+
+              if (data.type === 'success') {
+                setActionMessage({ type: 'success', text: data.message })
+                setIsDelivering(false)
+                return
+              }
+
+              if (data.type === 'error' || data.type === 'warning') {
+                setActionMessage({ type: 'error', text: data.message })
+                setIsDelivering(false)
+                return
+              }
+
+              if (/安全校验|风控|验证/.test(data.message)) {
+                setActionMessage({ type: 'info', text: data.message })
+              }
+            } catch (error) {
+              console.error('[Boss SSE] 解析进度消息失败:', error)
             }
           },
         },
@@ -366,7 +452,7 @@ export default function BossPage() {
     return `[${list.join(',')}]`
   }
 
-  const handleSave = async (silent: boolean = false, overrides?: Partial<BossConfig>) => {
+  const handleSave = async (silent: boolean = false, overrides?: Partial<BossConfig>): Promise<boolean> => {
     try {
       // 组装要保存的负载：多选使用括号列表
       const payload: BossConfig = {
@@ -403,6 +489,7 @@ export default function BossPage() {
           setSaveResult({ success: true, message: '保存成功，配置与Cookie已更新。' })
           setShowSaveDialog(true)
         }
+        return true
       } else {
         // 保存失败：不弹框，记录日志
         console.warn('保存失败：后端返回非 2xx 状态')
@@ -410,6 +497,7 @@ export default function BossPage() {
           setSaveResult({ success: false, message: '保存失败：后端返回异常状态。' })
           setShowSaveDialog(true)
         }
+        return false
       }
     } catch (error) {
       console.error('Failed to save config:', error)
@@ -418,6 +506,7 @@ export default function BossPage() {
         setSaveResult({ success: false, message: '保存失败：网络或服务异常。' })
         setShowSaveDialog(true)
       }
+      return false
     }
   }
 
@@ -472,6 +561,21 @@ export default function BossPage() {
 
   const handleStartDelivery = async () => {
     try {
+      setActionMessage(null)
+      const saveOk = await handleSave(true)
+      if (!saveOk) {
+        setActionMessage({ type: 'error', text: '启动前自动保存当前配置失败，请先点击“保存配置”后再试。' })
+        setIsDelivering(false)
+        return
+      }
+
+      const loggedIn = await refreshBossLoginStatus()
+      if (!loggedIn) {
+        setActionMessage({ type: 'error', text: 'Boss 当前仍未识别为已登录，请先在浏览器标签页完成登录。' })
+        setIsDelivering(false)
+        return
+      }
+
       setIsDelivering(true)
       const response = await fetch('http://localhost:8888/api/boss/start', {
         method: 'POST',
@@ -479,15 +583,18 @@ export default function BossPage() {
       const data = await response.json()
 
       if (data.success) {
-        // 启动成功：不弹框
+        setActionMessage({ type: 'info', text: 'Boss任务已启动，正在执行，请等待结果更新。' })
       } else {
-        // 启动失败：不弹框
         console.warn('启动失败：', data.message)
+        setActionMessage({ type: 'error', text: data.message || 'Boss任务启动失败。' })
+        if (data.status === 'not_logged_in') {
+          await refreshBossLoginStatus()
+        }
         setIsDelivering(false)
       }
     } catch (error) {
       console.error('Failed to start delivery:', error)
-      // 启动失败：不弹框
+      setActionMessage({ type: 'error', text: '启动失败：网络或服务异常。' })
       setIsDelivering(false)
     }
   }
@@ -577,6 +684,18 @@ export default function BossPage() {
         }
       />
 
+      {actionMessage && (
+        <div className={`rounded-xl border px-4 py-3 text-sm shadow-sm ${
+          actionMessage.type === 'error'
+            ? 'border-red-200 bg-red-50 text-red-700'
+            : actionMessage.type === 'info'
+              ? 'border-blue-200 bg-blue-50 text-blue-700'
+              : 'border-emerald-200 bg-emerald-50 text-emerald-700'
+        }`}>
+          {actionMessage.text}
+        </div>
+      )}
+
       <Tabs defaultValue="config" className="w-full">
         <TabsList className="grid w-full grid-cols-2">
           <TabsTrigger value="config">平台配置</TabsTrigger>
@@ -596,7 +715,7 @@ export default function BossPage() {
             <CardContent>
               <div className="space-y-4">
                 <p className="text-sm text-muted-foreground">请在浏览器标签页中登录 Boss 直聘平台，登录成功后系统会自动检测登录状态。</p>
-                <p className="text-sm text-muted-foreground">登录成功后，点击“开始投递”按钮启动自动投递任务。</p>
+                <p className="text-sm text-muted-foreground">登录成功后，点击“开始投递”按钮启动自动投递任务，系统会先自动保存当前配置。</p>
                 <p className="text-sm text-muted-foreground">点击“保存配置”按钮可手动保存当前登录相关信息到数据库。</p>
               </div>
             </CardContent>

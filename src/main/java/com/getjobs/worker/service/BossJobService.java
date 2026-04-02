@@ -42,19 +42,6 @@ public class BossJobService implements JobPlatformService {
         }
 
         try {
-            // 获取Boss页面实例
-            Page page = playwrightManager.getBossPage();
-            if (page == null) {
-                progressCallback.accept(JobProgressMessage.error(PLATFORM, "Boss页面未初始化"));
-                return;
-            }
-
-            // 检查是否已登录
-            if (!playwrightManager.isLoggedIn(PLATFORM)) {
-                progressCallback.accept(JobProgressMessage.error(PLATFORM, "请先登录Boss直聘"));
-                return;
-            }
-
             // 通过校验后再标记运行
             isRunning = true;
             shouldStop = false;
@@ -62,35 +49,56 @@ public class BossJobService implements JobPlatformService {
             // 暂停后台登录监控，避免与投递流程并发访问同一Page
             playwrightManager.pauseBossMonitoring();
 
-            // 加载配置（统一从 boss_config 专表读取）
-            BossConfig config = configService.getBossConfig();
-            progressCallback.accept(JobProgressMessage.info(PLATFORM, "配置加载成功"));
-
-            progressCallback.accept(JobProgressMessage.info(PLATFORM, "开始投递任务..."));
-
-            // 创建Boss实例并执行投递
-            Boss.ProgressCallback bossCallback = (message, current, total) -> {
-                if (current != null && total != null) {
-                    progressCallback.accept(JobProgressMessage.progress(PLATFORM, message, current, total));
-                } else {
-                    progressCallback.accept(JobProgressMessage.info(PLATFORM, message));
+            playwrightManager.runWithAutomationLock(PLATFORM, () -> {
+                // 获取Boss页面实例
+                Page page = playwrightManager.getBossPage();
+                if (page == null) {
+                    progressCallback.accept(JobProgressMessage.error(PLATFORM, "Boss页面未初始化"));
+                    return;
                 }
-            };
 
-            Boss boss = bossProvider.getObject();
-            boss.setPage(page);
-            boss.setConfig(config);
-            boss.setProgressCallback(bossCallback);
-            boss.setShouldStopCallback(this::shouldStop);
-            boss.prepare();
+                // 检查是否已登录
+                if (!playwrightManager.isLoggedIn(PLATFORM)) {
+                    progressCallback.accept(JobProgressMessage.error(PLATFORM, "请先登录Boss直聘"));
+                    return;
+                }
 
-            int deliveredCount = boss.execute();
+                // 加载配置（统一从 boss_config 专表读取）
+                BossConfig config = configService.getBossConfig();
+                progressCallback.accept(JobProgressMessage.info(PLATFORM, "配置加载成功"));
 
-            progressCallback.accept(JobProgressMessage.success(PLATFORM,
-                String.format("投递任务完成，共发起%d个聊天", deliveredCount)));
+                progressCallback.accept(JobProgressMessage.info(PLATFORM, "开始投递任务..."));
+
+                // 创建Boss实例并执行投递
+                Boss.ProgressCallback bossCallback = (message, current, total) -> {
+                    if (current != null && total != null) {
+                        progressCallback.accept(JobProgressMessage.progress(PLATFORM, message, current, total));
+                    } else {
+                        progressCallback.accept(JobProgressMessage.info(PLATFORM, message));
+                    }
+                };
+
+                Boss boss = bossProvider.getObject();
+                boss.setPage(page);
+                boss.setConfig(config);
+                boss.setProgressCallback(bossCallback);
+                boss.setShouldStopCallback(this::shouldStop);
+                boss.prepare();
+
+                int deliveredCount = boss.execute();
+
+                progressCallback.accept(JobProgressMessage.success(PLATFORM,
+                    String.format("投递任务完成，共发起%d个聊天", deliveredCount)));
+            });
         } catch (Exception e) {
-            log.error("Boss投递任务执行失败", e);
-            progressCallback.accept(JobProgressMessage.error(PLATFORM, "投递失败: " + e.getMessage()));
+            String errorMessage = e.getMessage() == null ? "未知错误" : e.getMessage();
+            if (errorMessage.contains("Boss触发安全校验") || errorMessage.contains("Boss未进入职位搜索页")) {
+                log.warn("Boss投递任务被中断: {}", errorMessage);
+                progressCallback.accept(JobProgressMessage.warning(PLATFORM, errorMessage));
+            } else {
+                log.error("Boss投递任务执行失败", e);
+                progressCallback.accept(JobProgressMessage.error(PLATFORM, "投递失败: " + errorMessage));
+            }
         } finally {
             isRunning = false;
             shouldStop = false;

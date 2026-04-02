@@ -384,16 +384,24 @@ public class JobController {
     public ResponseEntity<Map<String, Object>> start51jobJob() {
         Map<String, Object> response = new HashMap<>();
         try {
-            if (!playwrightManager.isLoggedIn("51job")) {
-                response.put("success", false);
-                response.put("message", "请先登录51job");
-                response.put("status", "not_logged_in");
-                return ResponseEntity.badRequest().body(response);
-            }
             if (job51JobService.isRunning()) {
                 response.put("success", false);
                 response.put("message", "51job任务已在运行中，请等待当前任务完成");
                 response.put("status", "running");
+                return ResponseEntity.badRequest().body(response);
+            }
+            String activePlatform = playwrightManager.getActiveAutomationPlatform();
+            if (activePlatform != null && !activePlatform.equals("51job")) {
+                response.put("success", false);
+                response.put("message", "当前有其他平台任务正在运行，请等待完成后再启动51job");
+                response.put("status", "other_platform_running");
+                response.put("activePlatform", activePlatform);
+                return ResponseEntity.badRequest().body(response);
+            }
+            if (!playwrightManager.isLoggedIn("51job")) {
+                response.put("success", false);
+                response.put("message", "请先登录51job");
+                response.put("status", "not_logged_in");
                 return ResponseEntity.badRequest().body(response);
             }
             CompletableFuture.runAsync(() -> job51JobService.executeDelivery(pm -> {

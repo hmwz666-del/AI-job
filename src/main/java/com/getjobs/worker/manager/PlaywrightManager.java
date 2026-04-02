@@ -22,9 +22,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 /**
@@ -65,6 +65,13 @@ public class PlaywrightManager {
 
     // 登录状态监听器
     private final List<Consumer<LoginStatusChange>> loginStatusListeners = new CopyOnWriteArrayList<>();
+
+    // Playwright Java 连接并非线程安全，所有浏览器自动化任务需串行执行
+    private final ReentrantLock automationLock = new ReentrantLock(true);
+    private volatile String activeAutomationPlatform;
+
+    // 启动阶段先完成各平台初始化，再开启定时登录检测，避免未完成初始化时误判状态
+    private volatile boolean monitoringReady = false;
 
     // 控制是否暂停对bossPage的后台监控，避免与任务执行并发访问同一页面
     private volatile boolean bossMonitoringPaused = false;
@@ -116,6 +123,8 @@ public class PlaywrightManager {
         log.info("========================================");
 
         try {
+            monitoringReady = false;
+
             // 启动Playwright
             playwright = Playwright.create();
             log.info("✓ Playwright引擎已启动");
@@ -156,17 +165,15 @@ public class PlaywrightManager {
             zhilianPage.setDefaultTimeout(DEFAULT_TIMEOUT);
             log.info("✓ 智联招聘 Page已创建");
 
-            // 并发执行各平台的初始化逻辑（导航、Cookie加载等）
-            log.info("开始并发初始化所有平台...");
-            CompletableFuture<Void> bossFuture = CompletableFuture.runAsync(this::setupBossPlatform);
-            CompletableFuture<Void> liepinFuture = CompletableFuture.runAsync(this::setupLiepinPlatform);
-            CompletableFuture<Void> job51Future = CompletableFuture.runAsync(this::setup51jobPlatform);
-            CompletableFuture<Void> zhilianFuture = CompletableFuture.runAsync(this::setupZhilianPlatform);
+            // Playwright Java 连接对并发访问较敏感，平台初始化按顺序执行更稳定
+            log.info("开始顺序初始化所有平台...");
+            setupBossPlatform();
+            setupLiepinPlatform();
+            setup51jobPlatform();
+            setupZhilianPlatform();
+            monitoringReady = true;
 
-            // 等待所有平台初始化完成
-            CompletableFuture.allOf(bossFuture, liepinFuture, job51Future, zhilianFuture).join();
-
-            log.info("✓ 浏览器自动化引擎初始化完成（所有平台已并发启动）");
+            log.info("✓ 浏览器自动化引擎初始化完成（所有平台已顺序启动）");
             log.info("========================================");
         } catch (Exception e) {
             log.error("✗ 浏览器自动化引擎初始化失败", e);
@@ -288,7 +295,62 @@ public class PlaywrightManager {
      * 检查Boss是否已登录
      */
     private boolean checkIfLoggedIn() {
-        // 更稳健的登录判断：优先检测用户头像/昵称是否可见；备用检测登录入口是否可见且包含“登录”文本
+        // 优先用页面内脚本直接判断，避免 Locator.isVisible 在复杂页面状态下误判。
+        try {
+            Object result = bossPage.evaluate("""
+                    () => {
+                      const firstVisibleText = (selectors) => {
+                        for (const sel of selectors) {
+                          const el = document.querySelector(sel);
+                          if (!el) continue;
+                          const style = window.getComputedStyle(el);
+                          const rect = el.getBoundingClientRect();
+                          const visible = style.display !== 'none'
+                            && style.visibility !== 'hidden'
+                            && style.opacity !== '0'
+                            && rect.width > 0
+                            && rect.height > 0;
+                          if (visible) {
+                            return (el.textContent || '').trim();
+                          }
+                        }
+                        return '';
+                      };
+
+                      const loggedInText = firstVisibleText([
+                        'li.nav-figure span.label-text',
+                        'li.nav-figure',
+                        '.nav-figure',
+                        '.user-nav'
+                      ]);
+                      if (loggedInText && (loggedInText.includes('退出登录')
+                        || loggedInText.includes('个人中心')
+                        || loggedInText.includes('账号与安全中心')
+                        || loggedInText.length > 1)) {
+                        return true;
+                      }
+
+                      const loginText = firstVisibleText([
+                        'li.nav-sign a',
+                        '[ka="header-login"]',
+                        '.btns',
+                        '.btn-sign-switch'
+                      ]);
+                      if (loginText && (loginText.includes('登录') || loginText.includes('注册'))) {
+                        return false;
+                      }
+
+                      return false;
+                    }
+                    """);
+            if (result instanceof Boolean value) {
+                return value;
+            }
+        } catch (Exception e) {
+            log.debug("通过页面脚本检测Boss登录状态失败: {}", e.getMessage());
+        }
+
+        // 兜底使用 Locator 检测，兼容脚本执行异常的场景。
         try {
             Locator userLabel = bossPage.locator("li.nav-figure span.label-text").first();
             if (userLabel.isVisible()) {
@@ -317,6 +379,34 @@ public class PlaywrightManager {
 
         // 无法明确检测到登录特征时，保守返回未登录
         return false;
+    }
+
+    /**
+     * 实时刷新 Boss 登录状态。
+     * 用于接口调用前重新探测，避免前端只拿到过期的缓存状态。
+     */
+    public boolean refreshBossLoginStatus() {
+        if (isAutomationBusy()) {
+            return isLoggedIn("boss");
+        }
+
+        automationLock.lock();
+        try {
+            boolean isLoggedIn = checkIfLoggedIn();
+            Boolean previousStatus = loginStatus.get("boss");
+
+            if (isLoggedIn) {
+                if (previousStatus == null || !previousStatus) {
+                    onLoginSuccess("boss");
+                }
+                return true;
+            }
+
+            // Boss 页面偶发会出现短暂误判；若之前已确认为登录，则保留缓存状态，避免把有效登录态打回未登录。
+            return Boolean.TRUE.equals(previousStatus);
+        } finally {
+            automationLock.unlock();
+        }
     }
 
     /**
@@ -753,6 +843,10 @@ public class PlaywrightManager {
   private void save51jobCookiesToDatabase(String remark) {
       try {
           List<com.microsoft.playwright.options.Cookie> cookies = filterCookiesByDomain(context.cookies(), JOB51_DOMAIN);
+          if (shouldKeepExistingCookies("51job", cookies)) {
+              log.warn("检测到51job当前Cookie为空，保留数据库中已有的非空Cookie记录");
+              return;
+          }
           // 使用ObjectMapper序列化为JSON字符串
           String cookieJson = new ObjectMapper().writeValueAsString(cookies);
           boolean result = cookieService.saveOrUpdateCookie("51job", cookieJson, remark);
@@ -1183,6 +1277,10 @@ public class PlaywrightManager {
     private void saveZhilianCookiesToDatabase(String remark) {
         try {
             List<com.microsoft.playwright.options.Cookie> cookies = filterCookiesByDomain(context.cookies(), ZHILIAN_DOMAIN);
+            if (shouldKeepExistingCookies("zhilian", cookies)) {
+                log.warn("检测到智联招聘当前Cookie为空，保留数据库中已有的非空Cookie记录");
+                return;
+            }
             // 使用ObjectMapper序列化为JSON字符串
             String cookieJson = new ObjectMapper().writeValueAsString(cookies);
             boolean result = cookieService.saveOrUpdateCookie("zhilian", cookieJson, remark);
@@ -1290,6 +1388,10 @@ public class PlaywrightManager {
     private void saveLiepinCookiesToDatabase(String remark) {
         try {
             List<com.microsoft.playwright.options.Cookie> cookies = filterCookiesByDomain(context.cookies(), LIEPIN_DOMAIN);
+            if (shouldKeepExistingCookies("liepin", cookies)) {
+                log.warn("检测到猎聘当前Cookie为空，保留数据库中已有的非空Cookie记录");
+                return;
+            }
             // 使用ObjectMapper序列化为JSON字符串
             String cookieJson = new ObjectMapper().writeValueAsString(cookies);
             boolean result = cookieService.saveOrUpdateCookie("liepin", cookieJson, remark);
@@ -1390,6 +1492,10 @@ public class PlaywrightManager {
     private void saveBossCookiesToDatabase(String remark) {
         try {
             List<com.microsoft.playwright.options.Cookie> cookies = filterCookiesByDomain(context.cookies(), BOSS_DOMAIN);
+            if (shouldKeepExistingCookies("boss", cookies)) {
+                log.warn("检测到Boss当前Cookie为空，保留数据库中已有的非空Cookie记录");
+                return;
+            }
             // 使用ObjectMapper序列化为JSON字符串
             String cookieJson = new ObjectMapper().writeValueAsString(cookies);
             boolean result = cookieService.saveOrUpdateCookie("boss", cookieJson, remark);
@@ -1432,6 +1538,9 @@ public class PlaywrightManager {
      */
     @Scheduled(fixedDelay = 3000)
     public void scheduledLoginCheck() {
+        if (!monitoringReady || automationLock.isLocked()) {
+            return;
+        }
         try {
             if (liepinPage != null && !liepinMonitoringPaused) {
                 checkLiepinLoginStatus(liepinPage);
@@ -1465,6 +1574,27 @@ public class PlaywrightManager {
     public void resumeBossMonitoring() {
         bossMonitoringPaused = false;
         log.debug("Boss登录监控已恢复");
+    }
+
+    /**
+     * 串行执行浏览器自动化任务，避免不同平台并发访问同一 Playwright 连接。
+     */
+    public void runWithAutomationLock(String platform, Runnable action) {
+        automationLock.lock();
+        activeAutomationPlatform = platform;
+        try {
+            action.run();
+        } finally {
+            activeAutomationPlatform = null;
+            automationLock.unlock();
+        }
+    }
+
+    /**
+     * 当前是否有平台正在占用浏览器自动化连接。
+     */
+    public boolean isAutomationBusy() {
+        return automationLock.isLocked();
     }
 
     /**
@@ -1572,7 +1702,7 @@ public class PlaywrightManager {
             loginStatus.put(platform, isLoggedIn);
 
             // Boss平台：在设置未登录状态时，顺带引导到登录页并切换二维码扫码
-            if ("boss".equals(platform) && !isLoggedIn) {
+            if ("boss".equals(platform) && !isLoggedIn && !bossMonitoringPaused && !automationLock.isLocked()) {
                 try {
                     if (bossPage != null) {
                         String currentUrl = null;
@@ -1703,6 +1833,30 @@ public class PlaywrightManager {
         }
 
         return filtered;
+    }
+
+    private boolean shouldKeepExistingCookies(String platform, List<Cookie> cookies) {
+        if (cookies != null && !cookies.isEmpty()) {
+            return false;
+        }
+
+        try {
+            CookieEntity existingCookie = cookieService.getCookieByPlatform(platform);
+            if (existingCookie == null) {
+                return false;
+            }
+
+            String existingValue = existingCookie.getCookieValue();
+            if (existingValue == null) {
+                return false;
+            }
+
+            String trimmed = existingValue.trim();
+            return !trimmed.isEmpty() && !"[]".equals(trimmed);
+        } catch (Exception e) {
+            log.debug("检查{}历史Cookie时发生异常: {}", platform, e.getMessage());
+            return false;
+        }
     }
 
     /**

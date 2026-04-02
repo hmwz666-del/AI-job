@@ -46,12 +46,34 @@ export default function LiepinPage() {
   const [isLoggedIn, setIsLoggedIn] = useState(false)
   const [isDelivering, setIsDelivering] = useState(false)
   const [checkingLogin, setCheckingLogin] = useState(true)
+  const [actionMessage, setActionMessage] = useState<{ success: boolean; message: string } | null>(null)
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
   const [showLogoutResultDialog, setShowLogoutResultDialog] = useState(false)
   const [logoutResult, setLogoutResult] = useState<{ success: boolean; message: string } | null>(null)
 
+  const refreshLiepinLoginStatus = async () => {
+    try {
+      const response = await fetch('http://localhost:8888/api/liepin/login-status')
+      const data = await response.json()
+      if (data.success) {
+        const loggedIn = Boolean(data.isLoggedIn)
+        setIsLoggedIn(loggedIn)
+        if (loggedIn) {
+          setActionMessage(null)
+        }
+        return loggedIn
+      }
+    } catch (error) {
+      console.warn('Failed to refresh liepin login status:', error)
+    } finally {
+      setCheckingLogin(false)
+    }
+    return false
+  }
+
   useEffect(() => {
     fetchAllData()
+    void refreshLiepinLoginStatus()
 
     // 确保在客户端环境且 EventSource 可用
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
@@ -75,6 +97,9 @@ export default function LiepinPage() {
             try {
               const data = JSON.parse(event.data)
               setIsLoggedIn(data.liepinLoggedIn || false)
+              if (data.liepinLoggedIn) {
+                setActionMessage(null)
+              }
               setCheckingLogin(false)
             } catch (error) {
               console.error('[SSE] 解析连接消息失败:', error)
@@ -88,6 +113,9 @@ export default function LiepinPage() {
               const data = JSON.parse(event.data)
               if (data.platform === 'liepin') {
                 setIsLoggedIn(data.isLoggedIn)
+                if (data.isLoggedIn) {
+                  setActionMessage(null)
+                }
                 setCheckingLogin(false)
               }
             } catch (error) {
@@ -159,7 +187,7 @@ export default function LiepinPage() {
     }
   }
 
-  const handleSave = async () => {
+  const handleSave = async (silent: boolean = false): Promise<boolean> => {
     try {
       const payload = { ...config, keywords: serializeKeywordsForDb(config.keywords) }
       const response = await fetch('http://localhost:8888/api/liepin/config', {
@@ -178,23 +206,47 @@ export default function LiepinPage() {
           console.warn('保存 Cookie 失败（Liepin）:', e)
         }
 
-        fetchAllData()
-        setSaveResult({ success: true, message: '保存成功，配置与Cookie已更新。' })
-        setShowSaveDialog(true)
+        await fetchAllData()
+        if (!silent) {
+          setSaveResult({ success: true, message: '保存成功，配置与Cookie已更新。' })
+          setShowSaveDialog(true)
+        }
+        return true
       } else {
         console.warn('保存失败：后端返回非 2xx 状态')
-        setSaveResult({ success: false, message: '保存失败：后端返回异常状态。' })
-        setShowSaveDialog(true)
+        if (!silent) {
+          setSaveResult({ success: false, message: '保存失败：后端返回异常状态。' })
+          setShowSaveDialog(true)
+        }
+        return false
       }
     } catch (error) {
       console.error('Failed to save config:', error)
-      setSaveResult({ success: false, message: '保存失败：网络或服务异常。' })
-      setShowSaveDialog(true)
+      if (!silent) {
+        setSaveResult({ success: false, message: '保存失败：网络或服务异常。' })
+        setShowSaveDialog(true)
+      }
+      return false
     }
   }
 
   const handleStartDelivery = async () => {
     try {
+      setActionMessage(null)
+      const saveOk = await handleSave(true)
+      if (!saveOk) {
+        setActionMessage({ success: false, message: '启动前自动保存当前配置失败，请先点击“保存配置”后再试。' })
+        setIsDelivering(false)
+        return
+      }
+
+      const loggedIn = await refreshLiepinLoginStatus()
+      if (!loggedIn) {
+        setActionMessage({ success: false, message: '猎聘当前仍未识别为已登录，请先在浏览器标签页完成登录。' })
+        setIsDelivering(false)
+        return
+      }
+
       setIsDelivering(true)
       const response = await fetch('http://localhost:8888/api/liepin/start', {
         method: 'POST',
@@ -202,15 +254,18 @@ export default function LiepinPage() {
       const data = await response.json()
 
       if (data.success) {
-        // 启动成功：不弹框
+        setActionMessage({ success: true, message: data.message || '猎聘任务启动成功。' })
       } else {
-        // 启动失败：不弹框
         console.warn('启动失败：', data.message)
+        setActionMessage({ success: false, message: data.message || '猎聘任务启动失败。' })
+        if (data.status === 'not_logged_in') {
+          await refreshLiepinLoginStatus()
+        }
         setIsDelivering(false)
       }
     } catch (error) {
       console.error('Failed to start delivery:', error)
-      // 启动失败：不弹框
+      setActionMessage({ success: false, message: '启动失败：网络或服务异常。' })
       setIsDelivering(false)
     }
   }
@@ -317,8 +372,17 @@ export default function LiepinPage() {
           <CardContent>
             <div className="space-y-4">
               <p className="text-sm text-muted-foreground">请在浏览器标签页中登录 猎聘 平台，登录成功后系统会自动检测登录状态。</p>
-              <p className="text-sm text-muted-foreground">登录成功后，点击“开始投递”按钮启动自动投递任务。</p>
+              <p className="text-sm text-muted-foreground">登录成功后，点击“开始投递”按钮启动自动投递任务，系统会先自动保存当前配置。</p>
               <p className="text-sm text-muted-foreground">点击“保存配置”按钮可手动保存当前登录相关信息到数据库。</p>
+              {actionMessage && (
+                <div className={`rounded-md border px-3 py-2 text-sm ${
+                  actionMessage.success
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                    : 'border-red-200 bg-red-50 text-red-700'
+                }`}>
+                  {actionMessage.message}
+                </div>
+              )}
             </div>
           </CardContent>
         </Card>

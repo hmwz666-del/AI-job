@@ -42,19 +42,6 @@ public class ZhilianJobService implements JobPlatformService {
         }
 
         try {
-            // 获取智联招聘页面实例
-            Page page = playwrightManager.getZhilianPage();
-            if (page == null) {
-                progressCallback.accept(JobProgressMessage.error(PLATFORM, "智联招聘页面未初始化"));
-                return;
-            }
-
-            // 检查是否已登录
-            if (!playwrightManager.isLoggedIn(PLATFORM)) {
-                progressCallback.accept(JobProgressMessage.error(PLATFORM, "请先登录智联招聘"));
-                return;
-            }
-
             // 通过校验后再标记运行
             isRunning = true;
             shouldStop = false;
@@ -62,32 +49,47 @@ public class ZhilianJobService implements JobPlatformService {
             // 暂停后台登录监控，避免与投递流程并发访问同一Page
             playwrightManager.pauseZhilianMonitoring();
 
-            // 加载配置（统一从 zhilian_config 专表读取）
-            ZhilianConfig config = configService.getZhilianConfig();
-            progressCallback.accept(JobProgressMessage.info(PLATFORM, "配置加载成功"));
-
-            progressCallback.accept(JobProgressMessage.info(PLATFORM, "开始投递任务..."));
-
-            // 创建ZhiLian实例并执行投递
-            ZhiLian.ProgressCallback zhilianCallback = (message, current, total) -> {
-                if (current != null && total != null) {
-                    progressCallback.accept(JobProgressMessage.progress(PLATFORM, message, current, total));
-                } else {
-                    progressCallback.accept(JobProgressMessage.info(PLATFORM, message));
+            playwrightManager.runWithAutomationLock(PLATFORM, () -> {
+                // 获取智联招聘页面实例
+                Page page = playwrightManager.getZhilianPage();
+                if (page == null) {
+                    progressCallback.accept(JobProgressMessage.error(PLATFORM, "智联招聘页面未初始化"));
+                    return;
                 }
-            };
 
-            ZhiLian zhilian = zhilianProvider.getObject();
-            zhilian.setPage(page);
-            zhilian.setConfig(config);
-            zhilian.setProgressCallback(zhilianCallback);
-            zhilian.setShouldStopCallback(this::shouldStop);
-            zhilian.prepare();
+                // 检查是否已登录
+                if (!playwrightManager.isLoggedIn(PLATFORM)) {
+                    progressCallback.accept(JobProgressMessage.error(PLATFORM, "请先登录智联招聘"));
+                    return;
+                }
 
-            int deliveredCount = zhilian.execute();
+                // 加载配置（统一从 zhilian_config 专表读取）
+                ZhilianConfig config = configService.getZhilianConfig();
+                progressCallback.accept(JobProgressMessage.info(PLATFORM, "配置加载成功"));
 
-            progressCallback.accept(JobProgressMessage.success(PLATFORM,
-                String.format("投递任务完成，共投递%d个职位", deliveredCount)));
+                progressCallback.accept(JobProgressMessage.info(PLATFORM, "开始投递任务..."));
+
+                // 创建ZhiLian实例并执行投递
+                ZhiLian.ProgressCallback zhilianCallback = (message, current, total) -> {
+                    if (current != null && total != null) {
+                        progressCallback.accept(JobProgressMessage.progress(PLATFORM, message, current, total));
+                    } else {
+                        progressCallback.accept(JobProgressMessage.info(PLATFORM, message));
+                    }
+                };
+
+                ZhiLian zhilian = zhilianProvider.getObject();
+                zhilian.setPage(page);
+                zhilian.setConfig(config);
+                zhilian.setProgressCallback(zhilianCallback);
+                zhilian.setShouldStopCallback(this::shouldStop);
+                zhilian.prepare();
+
+                int deliveredCount = zhilian.execute();
+
+                progressCallback.accept(JobProgressMessage.success(PLATFORM,
+                    String.format("投递任务完成，共投递%d个职位", deliveredCount)));
+            });
         } catch (Exception e) {
             log.error("智联招聘投递任务执行失败", e);
             progressCallback.accept(JobProgressMessage.error(PLATFORM, "投递失败: " + e.getMessage()));

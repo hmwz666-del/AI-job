@@ -20,6 +20,7 @@ import org.springframework.stereotype.Component;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.net.URL;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
@@ -41,6 +42,18 @@ import static com.getjobs.worker.boss.Locators.*;
 @Scope("prototype")
 @RequiredArgsConstructor
 public class Boss {
+    private static final String JOB_LIST_SELECTOR = "//ul[contains(@class, 'rec-job-list')]";
+    private static final String JOB_CARD_SELECTOR = JOB_LIST_SELECTOR + "//li[contains(@class, 'job-card-box')]";
+    private static final String JOB_CARD_FALLBACK_SELECTOR = "xpath=//a[contains(@href,'/job_detail/')]/ancestor::div[contains(@class,'sub-li')][1]";
+    private static final String JOB_DETAIL_LINK_SELECTOR = "a[href*='/job_detail/']";
+    private static final String JOB_RECOMMEND_RESULT_SELECTOR = ".job-recommend-result";
+    private static final String SEARCH_RESULT_ROOT_SELECTOR = ".job-list-container, .search-job-result, .job-recommend-result";
+    private static final List<String> SEARCH_PAGE_PATHS = List.of("/web/geek/jobs", "/web/geek/job");
+    private static final String SECURITY_CHECK_MESSAGE = "Boss触发安全校验，请先在Boss标签页完成验证后，再重新点击“开始投递”。";
+    private static final String SECURITY_CHECK_WAITING_MESSAGE = "Boss触发安全校验，请先在Boss标签页完成验证，系统正在等待验证通过...";
+    private static final String SECURITY_CHECK_RESOLVED_MESSAGE = "Boss安全校验已通过，继续投递。";
+    private static final String SEARCH_PAGE_MESSAGE = "Boss未进入职位搜索页，请先确认Boss标签页未停留在聊天页或其他页面后，再重新点击“开始投递”。";
+    private static final String EMPTY_RESULT_MESSAGE = "Boss当前筛选条件下暂无可投递岗位，已跳过本轮关键词。";
 
     @Setter
     private Page page;
@@ -57,8 +70,15 @@ public class Boss {
     private ProgressCallback progressCallback;
     @Setter
     private Supplier<Boolean> shouldStopCallback;
+    private String currentSearchUrl;
 
     private final List<Job> resultList = new ArrayList<>();
+
+    private enum JobListState {
+        READY,
+        EMPTY,
+        CANCELLED
+    }
 
     /**
      * 进度回调接口
@@ -89,6 +109,7 @@ public class Boss {
      * 执行投递
      */
     public int execute() {
+        prepareExecutionPage();
         for (String cityCode : config.getCityCode()) {
             if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
                 progressCallback.accept("用户取消投递", 0, 0);
@@ -101,6 +122,147 @@ public class Boss {
             }
         }
         return resultList.size();
+    }
+
+    private void prepareExecutionPage() {
+        if (page == null) {
+            return;
+        }
+        Page existingBossPage = findReusableBossPage();
+        if (existingBossPage != null) {
+            page = existingBossPage;
+            try {
+                page.setDefaultTimeout(60_000);
+            } catch (Exception ignored) {
+            }
+            try {
+                page.bringToFront();
+            } catch (Exception ignored) {
+            }
+            log.info("已接管现有Boss页签作为投递工作页，当前页面：{}", getCurrentUrl());
+            return;
+        }
+        try {
+            Page taskPage = page.context().newPage();
+            taskPage.setDefaultTimeout(60_000);
+            page = taskPage;
+            log.info("已为Boss投递任务创建独立工作页");
+        } catch (Exception e) {
+            log.warn("创建Boss独立工作页失败，继续复用当前页面: {}", e.getMessage());
+        }
+    }
+
+    private void adoptBossPage(Page targetPage, String reason) {
+        if (targetPage == null) {
+            return;
+        }
+        page = targetPage;
+        try {
+            page.setDefaultTimeout(60_000);
+        } catch (Exception ignored) {
+        }
+        try {
+            page.bringToFront();
+        } catch (Exception ignored) {
+        }
+        log.info("已切换Boss工作页({})，当前页面：{}", reason, getCurrentUrl());
+    }
+
+    private Page findReusableBossPage() {
+        try {
+            List<Page> pages = page.context().pages();
+            Page homePageCandidate = null;
+            ListIterator<Page> iterator = pages.listIterator(pages.size());
+            while (iterator.hasPrevious()) {
+                Page candidate = iterator.previous();
+                String candidateUrl = getPageUrl(candidate);
+                if (candidateUrl == null || !candidateUrl.contains("zhipin.com")) {
+                    continue;
+                }
+                if (isSecurityCheckUrl(candidateUrl) || candidateUrl.contains("/web/geek/chat") || candidateUrl.contains("/job_detail/")) {
+                    continue;
+                }
+                if (isJobSearchPage(candidateUrl)) {
+                    return candidate;
+                }
+                if (homePageCandidate == null && isBossHomePage(candidateUrl)) {
+                    homePageCandidate = candidate;
+                }
+            }
+            return homePageCandidate;
+        } catch (Exception e) {
+            log.debug("扫描可复用Boss页签失败: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    private Page findLatestBossSearchPage(Set<Page> excludePages) {
+        try {
+            List<Page> pages = page.context().pages();
+            ListIterator<Page> iterator = pages.listIterator(pages.size());
+            while (iterator.hasPrevious()) {
+                Page candidate = iterator.previous();
+                if (excludePages != null && excludePages.contains(candidate)) {
+                    continue;
+                }
+                String candidateUrl = getPageUrl(candidate);
+                if (candidateUrl == null || !candidateUrl.contains("zhipin.com")) {
+                    continue;
+                }
+                if (isJobSearchPage(candidateUrl)) {
+                    if (!isCompatibleSearchUrl(candidateUrl, currentSearchUrl)) {
+                        continue;
+                    }
+                    return candidate;
+                }
+            }
+        } catch (Exception e) {
+            log.debug("查找Boss职位结果页失败: {}", e.getMessage());
+        }
+        return null;
+    }
+
+    private boolean switchToExistingSearchPage() {
+        Page searchPage = findLatestBossSearchPage(null);
+        if (searchPage == null) {
+            return false;
+        }
+        if (searchPage != page) {
+            adoptBossPage(searchPage, "已存在职位结果页");
+        }
+        return true;
+    }
+
+    private boolean switchToNewlyOpenedBossPage(Set<Page> knownPages) {
+        try {
+            List<Page> pages = page.context().pages();
+            Page newBossPage = null;
+            ListIterator<Page> iterator = pages.listIterator(pages.size());
+            while (iterator.hasPrevious()) {
+                Page candidate = iterator.previous();
+                if (knownPages != null && knownPages.contains(candidate)) {
+                    continue;
+                }
+                String candidateUrl = getPageUrl(candidate);
+                if (candidateUrl == null || !candidateUrl.contains("zhipin.com")) {
+                    continue;
+                }
+                if (isJobSearchPage(candidateUrl) || isSecurityCheckUrl(candidateUrl)) {
+                    adoptBossPage(candidate, "首页搜索新开页");
+                    return true;
+                }
+                if (newBossPage == null) {
+                    newBossPage = candidate;
+                }
+            }
+            if (newBossPage != null) {
+                adoptBossPage(newBossPage, "首页搜索新开页");
+                return true;
+            }
+        } catch (Exception e) {
+            log.debug("切换Boss新开页失败: {}", e.getMessage());
+        }
+        return false;
     }
 
     /**
@@ -218,11 +380,18 @@ public class Boss {
             String encodedKeyword = URLEncoder.encode(keyword, StandardCharsets.UTF_8);
 
             String url = searchUrl + (searchUrl.contains("?") ? "&" : "?") + "query=" + encodedKeyword;
-            page.navigate(url, new Page.NavigateOptions()
-                    .setWaitUntil(com.microsoft.playwright.options.WaitUntilState.DOMCONTENTLOADED)
-                    .setTimeout(15_000));
-            // 等待列表容器出现，确保页面完成首屏渲染
-            page.waitForSelector("//ul[contains(@class, 'rec-job-list')]", new Page.WaitForSelectorOptions().setTimeout(60_000));
+            currentSearchUrl = normalizeSearchUrl(url);
+            navigateToSearchPage(url);
+            // 等待列表容器出现，若被 Boss 安全校验拦截则立刻给出明确提示。
+            JobListState jobListState = waitForJobListOrSecurityCheck();
+            if (jobListState == JobListState.CANCELLED) {
+                return;
+            }
+            if (jobListState == JobListState.EMPTY) {
+                log.info("【{}】当前筛选条件下未找到可投递岗位，跳过本轮", keyword);
+                progressCallback.accept(EMPTY_RESULT_MESSAGE + " 关键词：" + keyword, 0, 0);
+                continue;
+            }
 
             // 1. 基于 footer 出现滚动到底，确保加载全部岗位
             int lastCount = -1;
@@ -233,6 +402,7 @@ public class Boss {
                     progressCallback.accept("用户取消投递", 0, 0);
                     return;
                 }
+                assertNoSecurityCheck();
                 Locator footer = page.locator("div#footer, #footer");
                 if (footer.count() > 0 && footer.first().isVisible()) {
                     break; // 到达页面底部
@@ -241,7 +411,7 @@ public class Boss {
                 page.evaluate("() => window.scrollBy(0, Math.floor(window.innerHeight * 1.5))");
 
                 // 获取卡片数量变化，判断是否需要强制触底
-                Locator cardsProbe = page.locator("//ul[contains(@class, 'rec-job-list')]//li[contains(@class, 'job-card-box')]");
+                Locator cardsProbe = getJobCardsLocator();
                 int currentCount = cardsProbe.count();
                 if (currentCount == lastCount) {
                     stableTries++;
@@ -256,7 +426,8 @@ public class Boss {
                 }
             }
             // 统计最终岗位数量
-            Locator cardsFinal = page.locator("//ul[contains(@class, 'rec-job-list')]//li[contains(@class, 'job-card-box')]");
+            assertNoSecurityCheck();
+            Locator cardsFinal = getJobCardsLocator();
             int loadedCount = cardsFinal.count();
             log.info("【{}】岗位已全部加载，总数:{}", keyword, loadedCount);
             progressCallback.accept("岗位加载完成：" + keyword, 0, loadedCount);
@@ -266,7 +437,7 @@ public class Boss {
             PlaywrightUtil.sleep(1);
 
             // 3. 逐个遍历所有岗位
-            Locator cards = page.locator("//ul[contains(@class, 'rec-job-list')]//li[contains(@class, 'job-card-box')]");
+            Locator cards = getJobCardsLocator();
             int count = cards.count();
             for (int i = 0; i < count; i++) {
                 // 检查是否需要停止
@@ -274,9 +445,10 @@ public class Boss {
                     progressCallback.accept("用户取消投递", i, count);
                     return;
                 }
+                assertNoSecurityCheck();
 
                 // 重新获取卡片，避免元素过期
-                cards = page.locator("//ul[contains(@class, 'rec-job-list')]//li[contains(@class, 'job-card-box')]");
+                cards = getJobCardsLocator();
                 // 在点击卡片时同步等待岗位详情接口返回，随后解析并入库
                 Response detailResp = null;
                 try {
@@ -304,6 +476,7 @@ public class Boss {
                 } catch (Throwable ignore) {
                 }
                 PlaywrightUtil.sleep(1);
+                assertNoSecurityCheck();
 
                 // 统一从请求返回的 JSON 中获取数据并做过滤
                 String jobName = null;
@@ -575,7 +748,7 @@ public class Boss {
     }
 
     public static String buildSearchUrl(BossConfig config, String cityCode) {
-        String baseUrl = "https://www.zhipin.com/web/geek/jobs";
+        String baseUrl = "https://www.zhipin.com/web/geek/job";
         if (config == null) {
             return baseUrl;
         }
@@ -1111,6 +1284,480 @@ public class Boss {
             log.error("薪资解析异常！{}", e.getMessage(), e);
         }
         return null;
+    }
+
+    private JobListState waitForJobListOrSecurityCheck() {
+        long deadline = System.currentTimeMillis() + 60_000;
+        long emptyStateSince = -1L;
+        long guardedSearchSince = -1L;
+        while (System.currentTimeMillis() < deadline) {
+            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+                progressCallback.accept("用户取消投递", 0, 0);
+                return JobListState.CANCELLED;
+            }
+
+            assertNoSecurityCheck();
+            assertOnSearchPage();
+
+            String currentUrl = getCurrentUrl();
+            if (isSecurityGuardedSearchUrl(currentUrl)) {
+                if (guardedSearchSince < 0) {
+                    guardedSearchSince = System.currentTimeMillis();
+                } else if (System.currentTimeMillis() - guardedSearchSince >= 3_000) {
+                    recoverSecurityGuardedSearchPage(currentUrl);
+                    guardedSearchSince = System.currentTimeMillis();
+                    continue;
+                }
+            } else {
+                guardedSearchSince = -1L;
+            }
+
+            try {
+                Locator list = page.locator(JOB_LIST_SELECTOR);
+                if (list.count() > 0 && list.first().isVisible()) {
+                    return JobListState.READY;
+                }
+            } catch (Exception ignored) {
+            }
+
+            if (hasJobDetailLinks()) {
+                return JobListState.READY;
+            }
+
+            if (isEmptyJobResultPage()) {
+                if (emptyStateSince < 0) {
+                    emptyStateSince = System.currentTimeMillis();
+                } else if (System.currentTimeMillis() - emptyStateSince >= 10_000) {
+                    return JobListState.EMPTY;
+                }
+            } else {
+                emptyStateSince = -1L;
+            }
+
+            PlaywrightUtil.sleep(1);
+        }
+
+        assertNoSecurityCheck();
+        assertOnSearchPage();
+
+        throw new RuntimeException("等待Boss职位列表加载超时，当前页面：" + getCurrentUrl());
+    }
+
+    private void navigateToSearchPage(String url) {
+        url = normalizeSearchUrl(url);
+        String initialUrl = getCurrentUrl();
+        if (isBossHomePage(initialUrl) && shouldPreferHomeSearch(url) && searchFromBossHome(url)) {
+            return;
+        }
+        RuntimeException lastError = null;
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            try {
+                page.navigate(url, new Page.NavigateOptions()
+                        .setWaitUntil(com.microsoft.playwright.options.WaitUntilState.DOMCONTENTLOADED)
+                        .setTimeout(15_000));
+            } catch (Exception e) {
+                String currentUrl = getCurrentUrl();
+                log.warn("Boss搜索页导航异常，第{}次尝试。目标URL={}，当前URL={}，异常={}",
+                        attempt, url, currentUrl, e.getMessage());
+                if (isSecurityCheckUrl(currentUrl)) {
+                    assertNoSecurityCheck();
+                }
+                if (isJobSearchPage(currentUrl)) {
+                    return;
+                }
+                lastError = new RuntimeException("Boss搜索页导航失败: " + e.getMessage(), e);
+            }
+
+            syncSearchUrlFromCurrentPage();
+            assertNoSecurityCheck();
+            switchToExistingSearchPage();
+            if (isJobSearchPage()) {
+                return;
+            }
+
+            String currentUrl = getCurrentUrl();
+            if (isBossHomePage(currentUrl) && shouldPreferHomeSearch(url) && searchFromBossHome(url)) {
+                return;
+            }
+            log.warn("Boss搜索页导航后未停留在职位列表页，第{}次尝试强制跳转。目标URL={}，当前URL={}",
+                    attempt, url, currentUrl);
+
+            try {
+                page.evaluate("targetUrl => window.location.replace(targetUrl)", url);
+                PlaywrightUtil.sleep(1);
+            } catch (Exception e) {
+                log.debug("Boss搜索页强制跳转失败: {}", e.getMessage());
+                lastError = new RuntimeException("Boss搜索页强制跳转失败: " + e.getMessage(), e);
+            }
+
+            syncSearchUrlFromCurrentPage();
+            assertNoSecurityCheck();
+            switchToExistingSearchPage();
+            if (isJobSearchPage()) {
+                return;
+            }
+            currentUrl = getCurrentUrl();
+            if (isBossHomePage(currentUrl) && shouldPreferHomeSearch(url) && searchFromBossHome(url)) {
+                return;
+            }
+        }
+
+        assertOnSearchPage();
+        if (lastError != null) {
+            throw lastError;
+        }
+        throw new RuntimeException(SEARCH_PAGE_MESSAGE + " 当前页面：" + getCurrentUrl());
+    }
+
+    private void assertNoSecurityCheck() {
+        if (!isSecurityCheckPage()) {
+            return;
+        }
+        syncSearchUrlFromCurrentPage();
+        waitForSecurityCheckResolved();
+    }
+
+    private boolean isSecurityCheckPage() {
+        String url = getCurrentUrl();
+        return isSecurityCheckUrl(url);
+    }
+
+    private void assertOnSearchPage() {
+        String url = getCurrentUrl();
+        if (url == null || url.isBlank()) {
+            return;
+        }
+        if (isSecurityCheckUrl(url) || isJobSearchPage(url)) {
+            return;
+        }
+        if (switchToExistingSearchPage()) {
+            return;
+        }
+        if (url.contains("zhipin.com")) {
+            throw new RuntimeException(SEARCH_PAGE_MESSAGE + " 当前页面：" + url);
+        }
+    }
+
+    private boolean isJobSearchPage() {
+        return isJobSearchPage(getCurrentUrl());
+    }
+
+    private boolean isJobSearchPage(String url) {
+        try {
+            return url != null && SEARCH_PAGE_PATHS.stream().anyMatch(url::contains);
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private boolean isBossHomePage(String url) {
+        if (url == null || url.isBlank() || !url.contains("zhipin.com")) {
+            return false;
+        }
+        if (url.contains("/web/")) {
+            return false;
+        }
+        return url.startsWith("https://www.zhipin.com/");
+    }
+
+    private boolean searchFromBossHome(String url) {
+        String keyword = extractQueryParam(url, "query");
+        if (keyword == null || keyword.isBlank()) {
+            log.warn("Boss首页兜底搜索失败：未能从目标URL提取关键词，目标URL={}", url);
+            return false;
+        }
+        try {
+            Set<Page> knownPages = new HashSet<>(page.context().pages());
+            Locator input = page.locator("input[placeholder*='搜索职位'], input[placeholder*='搜索职位、公司'], input[placeholder*='搜索职位、公司']").first();
+            if (input.count() == 0) {
+                log.warn("Boss首页兜底搜索失败：未找到首页搜索输入框，当前页面={}", getCurrentUrl());
+                return false;
+            }
+            input.click();
+            input.fill(keyword);
+
+            Locator searchButton = page.locator("//button[contains(., '搜索')] | //a[contains(., '搜索')]").first();
+            if (searchButton.count() > 0) {
+                try {
+                    searchButton.click(new Locator.ClickOptions().setNoWaitAfter(true));
+                } catch (Exception e) {
+                    log.debug("Boss首页点击搜索后页面开始跳转，继续等待结果页: {}", e.getMessage());
+                }
+            } else {
+                try {
+                    input.press("Enter");
+                } catch (Exception e) {
+                    log.debug("Boss首页回车搜索后页面开始跳转，继续等待结果页: {}", e.getMessage());
+                }
+            }
+
+            long deadline = System.currentTimeMillis() + 8_000;
+            while (System.currentTimeMillis() < deadline) {
+                switchToNewlyOpenedBossPage(knownPages);
+                syncSearchUrlFromCurrentPage();
+                String currentUrl = getCurrentUrl();
+                if (isSecurityCheckUrl(currentUrl) || isJobSearchPage(currentUrl)) {
+                    break;
+                }
+                PlaywrightUtil.sleep(1);
+            }
+            assertNoSecurityCheck();
+            switchToExistingSearchPage();
+            if (!isJobSearchPage()) {
+                log.warn("Boss首页兜底搜索后仍未进入结果页，当前页面={}", getCurrentUrl());
+            }
+            return isJobSearchPage();
+        } catch (Exception e) {
+            log.warn("Boss首页兜底搜索失败: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    private boolean shouldPreferHomeSearch(String url) {
+        if (url == null || url.isBlank()) {
+            return false;
+        }
+        if (url.contains("_security_check=")) {
+            return false;
+        }
+        return url.contains("/web/geek/job");
+    }
+
+    private String extractQueryParam(String url, String key) {
+        try {
+            URL parsedUrl = new URL(url);
+            String query = parsedUrl.getQuery();
+            if (query == null || query.isBlank()) {
+                return null;
+            }
+            for (String part : query.split("&")) {
+                int idx = part.indexOf('=');
+                if (idx <= 0) {
+                    continue;
+                }
+                String paramKey = URLDecoder.decode(part.substring(0, idx), StandardCharsets.UTF_8);
+                if (!key.equals(paramKey)) {
+                    continue;
+                }
+                return URLDecoder.decode(part.substring(idx + 1), StandardCharsets.UTF_8);
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private boolean isSecurityCheckUrl(String url) {
+        if (url == null) {
+            return false;
+        }
+        return url.contains("/web/passport/zp/security.html")
+                || url.contains("/web/passport/zp/verify.html")
+                || url.contains("/web/common/security-check.html")
+                || url.contains("/web/user/safe/verify-slider");
+    }
+
+    private boolean isSecurityGuardedSearchUrl(String url) {
+        return isJobSearchPage(url) && url != null && url.contains("_security_check=");
+    }
+
+    private String getCurrentUrl() {
+        return getPageUrl(page);
+    }
+
+    private String getPageUrl(Page targetPage) {
+        try {
+            return targetPage != null ? targetPage.url() : "";
+        } catch (Exception ignored) {
+        }
+        return "";
+    }
+
+    private String normalizeSearchUrl(String url) {
+        if (url == null || url.isBlank()) {
+            return url;
+        }
+        int queryIndex = url.indexOf('?');
+        if (queryIndex < 0 || queryIndex >= url.length() - 1) {
+            return url;
+        }
+        String base = url.substring(0, queryIndex);
+        String query = url.substring(queryIndex + 1);
+        List<String> retained = new ArrayList<>();
+        for (String part : query.split("&")) {
+            if (part == null || part.isBlank()) {
+                continue;
+            }
+            int separator = part.indexOf('=');
+            String key = separator >= 0 ? part.substring(0, separator) : part;
+            String decodedKey;
+            try {
+                decodedKey = URLDecoder.decode(key, StandardCharsets.UTF_8);
+            } catch (Exception ignored) {
+                decodedKey = key;
+            }
+            if ("_security_check".equals(decodedKey)) {
+                continue;
+            }
+            retained.add(part);
+        }
+        return retained.isEmpty() ? base : base + "?" + String.join("&", retained);
+    }
+
+    private boolean hasJobDetailLinks() {
+        if (!isJobSearchPage()) {
+            return false;
+        }
+        try {
+            Locator resultRoot = getSearchResultRootLocator();
+            if (resultRoot.count() == 0) {
+                return false;
+            }
+            return resultRoot.first().locator(JOB_DETAIL_LINK_SELECTOR).count() > 0;
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private Locator getJobCardsLocator() {
+        Locator resultRoot = getSearchResultRootLocator();
+        if (resultRoot.count() == 0) {
+            return page.locator(JOB_CARD_SELECTOR);
+        }
+        try {
+            Locator oldCards = resultRoot.first().locator("li.job-card-box");
+            if (oldCards.count() > 0) {
+                return oldCards;
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            Locator fallbackCards = resultRoot.first()
+                    .locator("xpath=.//a[contains(@href,'/job_detail/')]/ancestor::div[contains(@class,'sub-li')][1]");
+            if (fallbackCards.count() > 0) {
+                return fallbackCards;
+            }
+        } catch (Exception ignored) {
+        }
+        return page.locator(JOB_CARD_SELECTOR);
+    }
+
+    private Locator getSearchResultRootLocator() {
+        return page.locator(SEARCH_RESULT_ROOT_SELECTOR);
+    }
+
+    private boolean isCompatibleSearchUrl(String candidateUrl, String expectedUrl) {
+        String normalizedCandidate = normalizeSearchUrl(candidateUrl);
+        String normalizedExpected = normalizeSearchUrl(expectedUrl);
+        if (normalizedExpected == null || normalizedExpected.isBlank()) {
+            return true;
+        }
+        if (normalizedCandidate != null && normalizedCandidate.equals(normalizedExpected)) {
+            return true;
+        }
+        String candidateQuery = extractQueryParam(normalizedCandidate, "query");
+        String expectedQuery = extractQueryParam(normalizedExpected, "query");
+        if (!Objects.equals(candidateQuery, expectedQuery)) {
+            return false;
+        }
+        String candidateCity = extractQueryParam(normalizedCandidate, "city");
+        String expectedCity = extractQueryParam(normalizedExpected, "city");
+        return Objects.equals(candidateCity, expectedCity);
+    }
+
+    private boolean isEmptyJobResultPage() {
+        try {
+            Locator root = page.locator(JOB_RECOMMEND_RESULT_SELECTOR);
+            if (root.count() == 0 || !root.first().isVisible()) {
+                return false;
+            }
+            if (hasJobDetailLinks()) {
+                return false;
+            }
+            String text = root.first().innerText();
+            return text == null || text.isBlank() || text.contains("暂无数据");
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private void syncSearchUrlFromCurrentPage() {
+        String url = getCurrentUrl();
+        if (isJobSearchPage(url)) {
+            String normalized = normalizeSearchUrl(url);
+            if (isCompatibleSearchUrl(normalized, currentSearchUrl)) {
+                currentSearchUrl = normalized;
+            }
+            return;
+        }
+        if (!isSecurityCheckUrl(url)) {
+            return;
+        }
+        String callbackUrl = extractQueryParam(url, "callbackUrl");
+        if (isJobSearchPage(callbackUrl)) {
+            String normalized = normalizeSearchUrl(callbackUrl);
+            if (isCompatibleSearchUrl(normalized, currentSearchUrl)) {
+                currentSearchUrl = normalized;
+            }
+        }
+    }
+
+    private void recoverSecurityGuardedSearchPage(String guardedUrl) {
+        String targetUrl = currentSearchUrl;
+        if (targetUrl == null || targetUrl.isBlank()) {
+            targetUrl = normalizeSearchUrl(guardedUrl);
+        } else {
+            targetUrl = normalizeSearchUrl(targetUrl);
+        }
+        if (targetUrl == null || targetUrl.isBlank()) {
+            return;
+        }
+
+        log.info("Boss结果页仍带安全校验参数，尝试恢复真实结果页。当前页面：{}，目标页面：{}", guardedUrl, targetUrl);
+        try {
+            page.navigate(targetUrl, new Page.NavigateOptions()
+                    .setWaitUntil(com.microsoft.playwright.options.WaitUntilState.DOMCONTENTLOADED)
+                    .setTimeout(15_000));
+        } catch (Exception e) {
+            log.warn("Boss恢复真实结果页失败，目标URL={}，当前URL={}，异常={}",
+                    targetUrl, getCurrentUrl(), e.getMessage());
+        }
+
+        syncSearchUrlFromCurrentPage();
+        assertNoSecurityCheck();
+        switchToExistingSearchPage();
+
+        if (isBossHomePage(getCurrentUrl()) && shouldPreferHomeSearch(targetUrl)) {
+            searchFromBossHome(targetUrl);
+        }
+    }
+
+    private void waitForSecurityCheckResolved() {
+        progressCallback.accept(SECURITY_CHECK_WAITING_MESSAGE, 0, 0);
+        long deadline = System.currentTimeMillis() + 120_000;
+        while (System.currentTimeMillis() < deadline) {
+            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+                progressCallback.accept("用户取消投递", 0, 0);
+                throw new RuntimeException("用户取消投递");
+            }
+            PlaywrightUtil.sleep(1);
+            syncSearchUrlFromCurrentPage();
+            if (!isSecurityCheckPage()) {
+                progressCallback.accept(SECURITY_CHECK_RESOLVED_MESSAGE, 0, 0);
+                if (switchToExistingSearchPage()) {
+                    return;
+                }
+                if (!isJobSearchPage() && currentSearchUrl != null && !currentSearchUrl.isBlank()) {
+                    log.info("Boss安全校验通过后，重新进入职位搜索页: {}", currentSearchUrl);
+                    if (isBossHomePage(getCurrentUrl()) && searchFromBossHome(currentSearchUrl)) {
+                        return;
+                    }
+                    navigateToSearchPage(currentSearchUrl);
+                    switchToExistingSearchPage();
+                }
+                return;
+            }
+        }
+        throw new RuntimeException(SECURITY_CHECK_MESSAGE);
     }
 
     private void waitForSliderVerify(Page page) {

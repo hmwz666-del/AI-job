@@ -271,19 +271,28 @@ public class ZhilianController {
         Map<String, Object> response = new HashMap<>();
 
         try {
-            // 未登录则不允许启动
-            if (!playwrightManager.isLoggedIn("zhilian")) {
-                response.put("success", false);
-                response.put("message", "请先登录智联招聘");
-                response.put("status", "not_logged_in");
-                return ResponseEntity.badRequest().body(response);
-            }
-
             // 检查是否已有任务在运行
             if (zhilianJobService.isRunning()) {
                 response.put("success", false);
                 response.put("message", "智联招聘任务已在运行中，请等待当前任务完成");
                 response.put("status", "running");
+                return ResponseEntity.badRequest().body(response);
+            }
+
+            String activePlatform = playwrightManager.getActiveAutomationPlatform();
+            if (activePlatform != null && !activePlatform.equals("zhilian")) {
+                response.put("success", false);
+                response.put("message", "当前有其他平台任务正在运行，请等待完成后再启动智联招聘");
+                response.put("status", "other_platform_running");
+                response.put("activePlatform", activePlatform);
+                return ResponseEntity.badRequest().body(response);
+            }
+
+            // 未登录则不允许启动
+            if (!playwrightManager.isLoggedIn("zhilian")) {
+                response.put("success", false);
+                response.put("message", "请先登录智联招聘");
+                response.put("status", "not_logged_in");
                 return ResponseEntity.badRequest().body(response);
             }
 
